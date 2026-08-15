@@ -161,6 +161,43 @@ def _send_local_image(client_port: str, to_wxid: str, file_path: str) -> None:
     _http_post_json(send_url, {"to_wxid": to_wxid, "file_path": file_path})
 
 
+def _fetch_library_emojis(client_port: str, limit: int = 10) -> list[tuple[str, int]]:
+    """从客户端表情收藏库随机获取表情 (md5, total_len)。"""
+    try:
+        url = f"http://127.0.0.1:{client_port}/api/v1/robot/emoji-library?limit={limit}"
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        items = payload.get("data") if isinstance(payload, dict) else payload
+        result: list[tuple[str, int]] = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            md5 = str(item.get("md5") or "").strip()
+            try:
+                total_len = int(item.get("total_len") or 0)
+            except (TypeError, ValueError):
+                total_len = 0
+            if md5 and total_len > 0:
+                result.append((md5, total_len))
+        return result
+    except Exception:
+        return []
+
+
+def _try_send_random_library(client_port: str, to_wxid: str) -> bool:
+    """尝试从表情收藏库随机发送一个表情；失败返回 False。"""
+    library = _fetch_library_emojis(client_port)
+    if not library:
+        return False
+    md5, total_len = random.choice(library)
+    try:
+        _send_emoji(client_port, to_wxid, md5, total_len)
+        return True
+    except Exception:
+        return False
+
+
 def _expand_json_array_values(values: list[str], label: str) -> list[str]:
     expanded: list[str] = []
     for value in values:
@@ -325,6 +362,10 @@ def main() -> int:
         if not auto and not hint:
             sys.stdout.write("缺少表情选择依据（请提供 --name / --names / --hint / --auto）\n")
             return 1
+        # 随机发送：优先从表情收藏库（微信聊天中出现过的表情）挑选，失败回退内置表情
+        if _try_send_random_library(client_port, to_wxid):
+            sys.stdout.write("表情发送成功\n")
+            return 0
         names = [random.choice(list(EMOJI_MAP.keys()))]
 
     emojis: list[dict[str, object]] = []
