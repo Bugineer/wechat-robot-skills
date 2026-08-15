@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
-"""发送微信表情技能：支持按名称、按消息关键词自动匹配、随机三种方式。
+"""发送微信表情/表情包技能：
 
-通过微信客户端接口发送内置表情（Md5 / TotalLen 协议），仅依赖 Python 标准库。
+1. 内置微信表情：按名称发送（Md5 / TotalLen 协议）；
+2. 表情包图片：根据用户消息提取语境关键词，去发表情（fabiaoqing.com）搜索表情包图片，
+   带 Referer 下载到本地临时文件后通过客户端本地图片接口发送；
+3. 搜索失败或没有命中语境关键词时，自动回退到匹配的内置表情或随机表情。
+
+仅依赖 Python 标准库。
 """
 
 from __future__ import annotations
@@ -12,7 +17,9 @@ import os
 import random
 import re
 import sys
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # Skill 运行环境通过 stdout 消费脚本输出，因此把错误输出也重定向到 stdout
@@ -54,6 +61,34 @@ KEYWORD_EMOJI: list[tuple[list[str], str]] = [
     (["涩涩", "开车", "好色"], "[禁止色色]"),
 ]
 
+# ============================================================
+# 语境关键词 -> (发表情搜索关键词, 回退内置表情)
+# 用于"根据用户消息获取符合当前语境的图片表情包"
+# ============================================================
+CONTEXT_MEME: list[tuple[list[str], tuple[str, str]]] = [
+    (["哈哈", "开心", "高兴", "快乐", "好笑", "笑死", "太棒", "nice", "棒", "嘿嘿", "嘻嘻"], ("开心", "[开心]")),
+    (["生气", "愤怒", "气死", "火大", "烦死", "气人", "炸了"], ("生气", "[生气]")),
+    (["无语", "晕", "服了", "尴尬", "无奈", "离谱", "裂开"], ("无语", "[无语]")),
+    (["哭", "伤心", "难过", "委屈", "呜呜", "泪", "心碎", "emo"], ("大哭", "[安慰]")),
+    (["厉害", "牛", "666", "佩服", "强啊", "优秀", "大神"], ("厉害", "[厉害]")),
+    (["嘲笑", "嘲讽", "笑你", "就这"], ("嘲讽", "[嘲笑]")),
+    (["可爱", "萌", "好乖"], ("可爱", "[开心]")),
+    (["爱你", "喜欢", "亲亲", "么么", "想你", "爱死"], ("爱你", "[爱心]")),
+    (["加油", "努力", "冲鸭", "奋斗"], ("加油", "[厉害]")),
+    (["谢谢", "感谢", "辛苦了"], ("谢谢", "[爱心]")),
+    (["震惊", "吓", "卧槽", "天啊", "离谱"], ("震惊", "[无语]")),
+    (["打你", "揍你", "锤你"], ("打你", "[打你]")),
+    (["涩涩", "开车", "好色"], ("禁止色色", "[禁止色色]")),
+    (["摸鱼", "躺平", "摆烂", "不想上班"], ("躺平", "[无语]")),
+    (["晚安", "睡觉", "睡了"], ("晚安", "[爱心]")),
+    (["早安", "早上好", "起床"], ("早安", "[开心]")),
+]
+
+MEME_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+)
+
 
 def _http_post_json(url: str, body: dict, timeout: int = 300) -> dict:
     data = json.dumps(body).encode("utf-8")
@@ -71,6 +106,59 @@ def _http_post_json(url: str, body: dict, timeout: int = 300) -> dict:
             return json.loads(text)
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"接口返回 HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')}")
+
+
+def _http_get_text(url: str, headers: dict | None = None, timeout: int = 30) -> str:
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:200]}")
+
+
+def _meme_search_base_url() -> str:
+    """发表情搜索地址，支持 MEME_SEARCH_BASE_URL 覆盖（用于测试/代理）。"""
+    return os.environ.get("MEME_SEARCH_BASE_URL", "").strip() or "https://www.fabiaoqing.com"
+
+
+def _search_meme_images(keyword: str, limit: int = 8) -> list[str]:
+    """在发表情按关键词搜索表情包图片，返回去重后的图片 URL 列表。"""
+    base = _meme_search_base_url().rstrip("/")
+    search_url = f"{base}/search/search/keyword/{urllib.parse.quote(keyword)}.html"
+    html = _http_get_text(search_url, headers={"User-Agent": MEME_USER_AGENT})
+    urls: list[str] = []
+    for url in re.findall(r'data-original="(https?://[^"]+)"', html):
+        if url not in urls and re.search(r"\.(jpg|jpeg|png|gif|webp)(\?|$)", url, re.I):
+            urls.append(url)
+        if len(urls) >= limit:
+            break
+    return urls
+
+
+def _download_image(url: str) -> str:
+    """带 Referer 下载表情包图片到本地临时文件，返回文件路径。"""
+    ext = ".jpg"
+    match = re.search(r"\.(jpg|jpeg|png|gif|webp)(\?|$)", url, re.I)
+    if match:
+        ext = f".{match.group(1).lower()}"
+    headers = {
+        "User-Agent": MEME_USER_AGENT,
+        "Referer": f"{_meme_search_base_url().rstrip('/')}/",
+    }
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = resp.read()
+    if len(data) < 100:
+        raise RuntimeError("下载的表情包图片内容为空")
+    with tempfile.NamedTemporaryFile(prefix="wechat-meme-", suffix=ext, delete=False) as f:
+        f.write(data)
+        return f.name
+
+
+def _send_local_image(client_port: str, to_wxid: str, file_path: str) -> None:
+    send_url = f"http://127.0.0.1:{client_port}/api/v1/robot/message/send/image/local"
+    _http_post_json(send_url, {"to_wxid": to_wxid, "file_path": file_path})
 
 
 def _expand_json_array_values(values: list[str], label: str) -> list[str]:
@@ -143,6 +231,16 @@ def _match_by_keyword(text: str) -> str | None:
     return None
 
 
+def _match_context_meme(text: str) -> tuple[str, str] | None:
+    """根据用户消息匹配 (发表情搜索关键词, 回退内置表情)。"""
+    lowered = text.lower()
+    for keywords, target in CONTEXT_MEME:
+        for keyword in keywords:
+            if keyword.lower() in lowered:
+                return target
+    return None
+
+
 def _lookup_emoji(name: str) -> dict[str, object]:
     """在 EMOJI_MAP 中查找表情，未找到抛出 ValueError。"""
     if name not in EMOJI_MAP:
@@ -154,6 +252,28 @@ def _lookup_emoji(name: str) -> dict[str, object]:
 def _send_emoji(client_port: str, to_wxid: str, md5: str, total_len: int) -> None:
     send_url = f"http://127.0.0.1:{client_port}/api/v1/robot/message/send/emoji"
     _http_post_json(send_url, {"to_wxid": to_wxid, "Md5": md5, "TotalLen": total_len})
+
+
+def _try_send_meme(client_port: str, to_wxid: str, search_keyword: str) -> bool:
+    """尝试搜索并发送表情包图片；成功返回 True，失败返回 False（由调用方回退）。"""
+    try:
+        image_urls = _search_meme_images(search_keyword)
+        if not image_urls:
+            return False
+        image_url = random.choice(image_urls)
+        temp_path = _download_image(image_url)
+    except Exception as exc:
+        # 搜索/下载失败不阻塞发送，交由调用方回退到内置表情
+        sys.stdout.write(f"[send-emoji] 表情包图片获取失败，回退内置表情: {exc}\n")
+        return False
+    try:
+        _send_local_image(client_port, to_wxid, temp_path)
+        return True
+    finally:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
 
 
 def main() -> int:
@@ -171,12 +291,32 @@ def main() -> int:
     hint = str(params.get("hint") or "").strip()
     auto = bool(params.get("auto"))
 
-    # 1) 显式名称
-    # 2) hint 中的 [xxx] 表情名称
-    # 3) hint 关键词匹配
-    # 4) 随机
+    client_port = os.environ.get("ROBOT_WECHAT_CLIENT_PORT", "").strip()
+    if not client_port:
+        sys.stdout.write("环境变量 ROBOT_WECHAT_CLIENT_PORT 未配置\n")
+        return 1
+    to_wxid = os.environ.get("ROBOT_FROM_WX_ID", "").strip()
+    if not to_wxid:
+        sys.stdout.write("环境变量 ROBOT_FROM_WX_ID 未配置\n")
+        return 1
+
+    # 选择顺序：
+    # 1) 显式名称（--name / --names）
+    # 2) hint 中的 [xxx] 内置表情名称
+    # 3) hint 语境关键词 -> 表情包图片（失败回退内置表情）
+    # 4) hint 情绪关键词 -> 内置表情
+    # 5) 随机内置表情
     if not names and hint:
         names = _extract_named_emojis(hint)
+    if not names and hint:
+        context = _match_context_meme(hint)
+        if context is not None:
+            search_keyword, fallback_emoji = context
+            if _try_send_meme(client_port, to_wxid, search_keyword):
+                sys.stdout.write("表情发送成功\n")
+                return 0
+            # 搜索/下载失败，回退到内置表情
+            names = [fallback_emoji]
     if not names and hint:
         matched = _match_by_keyword(hint)
         if matched:
@@ -193,15 +333,6 @@ def main() -> int:
             emojis.append(_lookup_emoji(name))
     except ValueError as exc:
         sys.stdout.write(f"{exc}\n")
-        return 1
-
-    client_port = os.environ.get("ROBOT_WECHAT_CLIENT_PORT", "").strip()
-    if not client_port:
-        sys.stdout.write("环境变量 ROBOT_WECHAT_CLIENT_PORT 未配置\n")
-        return 1
-    to_wxid = os.environ.get("ROBOT_FROM_WX_ID", "").strip()
-    if not to_wxid:
-        sys.stdout.write("环境变量 ROBOT_FROM_WX_ID 未配置\n")
         return 1
 
     try:
