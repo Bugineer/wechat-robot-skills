@@ -27,11 +27,12 @@ direct:
 
 ## 描述
 
-这是一个 AI 文本生成图片技能，当用户想通过文本描述生成图像时触发。使用 imagefree 开放接口（`https://imagefree.tingfengai.art`）完成文生图，无需配置 API Key。
+这是一个 AI 文本生成图片技能，当用户想通过文本描述生成图像时触发。使用 imagefree 文生图能力完成绘图，无需配置 API Key。支持两种接口模式：
 
-- 接口：`POST /v1/generate/async`（异步生成，自动排队，脚本轮询任务结果，典型耗时 20~45 秒）
+- **默认模式**：`https://imagefree.tingfengai.art`（自动完成 Cloudflare Turnstile 人机验证，`POST /v1/generate/async` 异步生成，脚本轮询任务结果，典型耗时 20~45 秒）
+- **直连官方模式**：`https://imagefree.net`（配置 `IMAGEFREE_TURNSTILE_TOKEN` 后自动切换，`POST /api/generate` 获取 taskId，再轮询 `/api/generate/status?taskId=...` 获取图片地址）
 - 支持画幅：`1:1` / `3:4` / `4:3` / `9:16` / `16:9`
-- 支持风格预设：`default`（原样生成）/ `anime`（动漫）/ `realistic`（写实摄影）/ `watercolor`（水彩）/ `ink`（水墨）/ `cyberpunk`（赛博朋克）
+- 支持风格预设：`default`（原样生成）/ `anime`（动漫）/ `realistic`（写实摄影）/ `watercolor`（水彩）/ `ink`（水墨）/ `cyberpunk`（赛博朋克）；官方模式下风格会作为提示词前缀注入，`default` 为原样提交
 - 生成成功后，脚本会自动调用微信客户端接口把图片发送给用户，无需再做额外处理。
 - 本技能脚本只依赖 Python 标准库，无需安装任何第三方依赖。
 
@@ -97,6 +98,7 @@ direct:
 - `ROBOT_FROM_WX_ID`：当前会话的发送对象，由机器人运行时注入，必填。
 - `ROBOT_WECHAT_CLIENT_PORT`：微信客户端服务端口，由机器人运行时注入，必填。
 - `IMAGEFREE_BASE_URL`：可选，imagefree 服务地址，默认 `https://imagefree.tingfengai.art`。
+- `IMAGEFREE_TURNSTILE_TOKEN`：可选，直连官方 `https://imagefree.net` 时必填；Cloudflare Turnstile 人机验证 token（有效期约 5 分钟，需在调用前获取）。
 
 ## 回复要求
 

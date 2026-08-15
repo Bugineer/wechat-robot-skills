@@ -20,9 +20,20 @@ import urllib.request
 sys.stderr = sys.stdout
 
 DEFAULT_BASE_URL = "https://imagefree.tingfengai.art"
+IMAGEFREE_NET_URL = "https://imagefree.net"
 
 SUPPORTED_ASPECT_RATIOS = ("1:1", "3:4", "4:3", "9:16", "16:9")
 SUPPORTED_MODELS = ("default", "anime", "realistic", "watercolor", "ink", "cyberpunk")
+
+# 官方 imagefree.net 没有独立的风格预设参数，风格由 prompt 描述决定；
+# 为兼容原有 model 参数，把风格预设映射为注入 prompt 的风格描述前缀。
+STYLE_PREFIX = {
+    "anime": "anime style, anime illustration,",
+    "realistic": "photorealistic, high detail, cinematic lighting,",
+    "watercolor": "watercolor painting style, soft washes,",
+    "ink": "traditional Chinese ink painting style, minimalist,",
+    "cyberpunk": "cyberpunk style, neon lights, futuristic city,",
+}
 
 REQUEST_TIMEOUT_SECONDS = 60    # 创建异步任务 / 查询任务状态的单次请求超时
 POLL_TIMEOUT_SECONDS = 540      # 轮询任务结果的最长时间（受宿主 600s 执行上限约束）
@@ -77,8 +88,82 @@ def _poll_task(task_url: str, timeout: int = POLL_TIMEOUT_SECONDS) -> str:
     raise RuntimeError("imagefree 生成超时，请稍后重试")
 
 
-def generate_image(base_url: str, prompt: str, model: str, aspect_ratio: str) -> str:
-    """调用 imagefree /v1/generate/async 异步生成图片，轮询任务结果并返回图片 URL。"""
+def _poll_imagefree_net_task(task_id: str, timeout: int = POLL_TIMEOUT_SECONDS) -> str:
+    """轮询 imagefree.net 官方接口的任务状态，返回图片 URL。"""
+    deadline = time.monotonic() + timeout
+    status_url = f"{_imagefree_net_url()}/api/generate/status?taskId={task_id}"
+    while time.monotonic() < deadline:
+        try:
+            status, _, raw = _http_request(status_url, "GET", timeout=REQUEST_TIMEOUT_SECONDS)
+        except Exception:
+            time.sleep(POLL_INTERVAL_SECONDS)
+            continue
+        try:
+            data = _parse_json(raw)
+        except Exception:
+            time.sleep(POLL_INTERVAL_SECONDS)
+            continue
+        if status != 200:
+            time.sleep(POLL_INTERVAL_SECONDS)
+            continue
+        if data.get("error"):
+            raise RuntimeError(f"imagefree.net 生成失败: {data['error']}")
+        task_status = data.get("status", "")
+        if task_status == "completed":
+            image_url = data.get("image") or ""
+            if not image_url:
+                raise RuntimeError("imagefree.net 任务完成但未返回图片地址")
+            return image_url
+        if task_status == "failed":
+            raise RuntimeError("imagefree.net 生成失败")
+        time.sleep(POLL_INTERVAL_SECONDS)
+    raise RuntimeError("imagefree.net 生成超时，请稍后重试")
+
+
+def _generate_imagefree_net(prompt: str, model: str, aspect_ratio: str, turnstile_token: str) -> str:
+    """直连 imagefree.net 官方接口：POST /api/generate -> taskId，再轮询 /api/generate/status。"""
+    if not turnstile_token.strip():
+        raise RuntimeError("直连 imagefree.net 需要配置环境变量 IMAGEFREE_TURNSTILE_TOKEN（Cloudflare Turnstile 人机验证 token）")
+
+    style_prefix = STYLE_PREFIX.get(model, "")
+    if style_prefix:
+        prompt = f"{style_prefix} {prompt}"
+
+    body = {
+        "prompt": prompt,
+        "aspect_ratio": aspect_ratio,
+        "turnstile_token": turnstile_token.strip(),
+    }
+    status, _, raw = _http_request(
+        f"{_imagefree_net_url()}/api/generate", "POST", body, timeout=REQUEST_TIMEOUT_SECONDS
+    )
+    if status != 200:
+        raise RuntimeError(f"imagefree.net 接口异常（HTTP {status}）: {raw.decode('utf-8', 'replace')}")
+    data = _parse_json(raw)
+    if data.get("error"):
+        raise RuntimeError(f"imagefree.net 生成失败: {data['error']}")
+    task_id = data.get("taskId") or ""
+    if not task_id:
+        raise RuntimeError("imagefree.net 未返回 taskId")
+    return _poll_imagefree_net_task(task_id)
+
+
+def _imagefree_net_url() -> str:
+    """官方 imagefree.net 地址，支持通过 IMAGEFREE_NET_URL 覆盖（用于测试/代理）。"""
+    return os.environ.get("IMAGEFREE_NET_URL", "").strip() or IMAGEFREE_NET_URL
+
+
+def generate_image(base_url: str, prompt: str, model: str, aspect_ratio: str,
+                   turnstile_token: str = "") -> str:
+    """生成图片并返回图片 URL。
+
+    - 配置了 IMAGEFREE_TURNSTILE_TOKEN 时，直连 imagefree.net 官方接口；
+    - 否则使用 imagefree.tingfengai.art 包装接口（自动完成 Cloudflare Turnstile 验证）。
+    """
+    if turnstile_token.strip():
+        return _generate_imagefree_net(prompt, model, aspect_ratio, turnstile_token)
+
+    # 调用 imagefree.tingfengai.art /v1/generate/async 异步生成，轮询任务结果
     endpoint = f"{base_url.rstrip('/')}/v1/generate/async"
     body = {
         "prompt": prompt,
@@ -174,7 +259,8 @@ def main() -> int:
     base_url = os.environ.get("IMAGEFREE_BASE_URL", "").strip() or DEFAULT_BASE_URL
 
     try:
-        image_url = generate_image(base_url, prompt, model, aspect_ratio)
+        turnstile_token = os.environ.get("IMAGEFREE_TURNSTILE_TOKEN", "").strip()
+        image_url = generate_image(base_url, prompt, model, aspect_ratio, turnstile_token)
     except Exception as exc:
         sys.stdout.write(f"调用 imagefree 生成图片失败: {exc}\n")
         return 1
